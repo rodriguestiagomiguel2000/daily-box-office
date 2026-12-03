@@ -1,6 +1,5 @@
 import { executeCollectionRun, getActiveProgress, CollectorJobResult } from "./collector";
 import { computeRoomStructuralBlocks } from "./revenue";
-import { executeRetentionPurge } from "./retention";
 import { envConfig } from "./env";
 
 class CollectorScheduler {
@@ -10,16 +9,15 @@ class CollectorScheduler {
   private lastRunTime: Date | null = null;
   private nextRunTime: Date | null = null;
   private lastRunResult: CollectorJobResult | null = null;
-  private lastRetentionPurgeDate: string | null = null;
 
   public start(intervalMinutes: number = 20) {
     this.intervalMinutes = Math.max(1, intervalMinutes);
     this.isRunning = true;
     console.log(`Collector scheduler started with ${this.intervalMinutes}-minute interval.`);
-    
+
     // Set next run time
     this.nextRunTime = new Date(Date.now() + this.intervalMinutes * 60 * 1000);
-    
+
     if (this.timer) {
       clearInterval(this.timer);
     }
@@ -79,19 +77,8 @@ class CollectorScheduler {
         console.error("[Scheduler] Error updating structural seat blocks:", err);
       });
 
-      // Daily overnight retention purge on granular tables (03:00 - 05:00 Lisbon time lull)
-      const lisbonHour = parseInt(
-        new Intl.DateTimeFormat("en-US", { timeZone: "Europe/Lisbon", hour: "numeric", hour12: false }).format(new Date()),
-        10
-      );
-      const lisbonToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Lisbon" }).format(new Date());
-      if (lisbonHour >= 3 && lisbonHour <= 5 && this.lastRetentionPurgeDate !== lisbonToday) {
-        this.lastRetentionPurgeDate = lisbonToday;
-        console.log(`[Scheduler] Overnight maintenance window (Lisbon hour ${lisbonHour}): triggering 45-day retention purge...`);
-        executeRetentionPurge({ retentionDays: 45 }).catch((err) => {
-          console.error("[Scheduler] Error executing daily overnight retention purge:", err);
-        });
-      }
+      // Note: retention purge is now triggered from /api/collector/cron endpoint instead of here
+      // This ensures it runs in production where the internal scheduler is disabled
 
       return result;
     } catch (err: any) {
@@ -122,7 +109,6 @@ class CollectorScheduler {
       nextRunTime: this.nextRunTime ? this.nextRunTime.toISOString() : null,
       lastRunResult: this.lastRunResult,
       activeProgress: active.progress,
-      lastRetentionPurgeDate: this.lastRetentionPurgeDate,
       collectorVersion: "2.0.0",
     };
   }

@@ -13,8 +13,8 @@ Aplicação full-stack para acompanhar a bilheteira de cinema em Portugal — fi
 
 ## Funcionalidades Principais
 
-- **Recolha automática** de dados de sessões, lugares vendidos e receita, correndo de 15 em 15 minutos
-- **Rankings de bilheteira** semanal e de fim de semana
+- **Recolha automática** de dados de sessões, lugares vendidos e receita, correndo de 60 em 60 minutos
+- **Rankings de bilheteira** diário, semanal e de fim de semana
 - **Curvas de pré-venda** por filme, mostrando a evolução das vendas antes da estreia
 - **Breakdown horário e diário** de receita e ocupação por filme e por sessão
 - **Previsão intraday** de receita com base no ritmo de vendas do dia
@@ -52,7 +52,7 @@ O scraper inclui lógica de resiliência (retries com backoff exponencial, timeo
 
 ### Scheduling
 
-A recolha corre a cada 20 minutos, acionada por um **Render Cron Job** que faz `POST` autenticado ao endpoint `/api/collector/cron` do backend. O scheduler interno em Node (`setInterval`) existe como alternativa, mas vem **desativado em produção** — o Render Cron é a fonte de verdade.
+A recolha corre a cada 60 minutos, acionada por um **Render Cron Job** que faz `POST` autenticado ao endpoint `/api/collector/cron` do backend. O scheduler interno em Node (`setInterval`) existe como alternativa, mas vem **desativado em produção** — o Render Cron é a fonte de verdade.
 
 ---
 

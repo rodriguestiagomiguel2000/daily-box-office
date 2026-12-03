@@ -901,9 +901,26 @@ export async function persistSingleSession(
           `;
           await client.query(seatInsertSQL, stateValues);
         }
+
+        // Delete previous snapshot's seat_states (keeping only first and latest)
+        // We keep the first snapshot by checking if there's an earlier one
+        const isFirstSnapshotRes = await client.query<{ count: string }>(
+          `SELECT COUNT(*) as count FROM seat_snapshots WHERE session_id = $1 AND collected_at < $2;`,
+          [sessionId, snap.collected_at]
+        );
+        const isFirstSnapshot = parseInt(isFirstSnapshotRes.rows[0]?.count || "0", 10) === 0;
+
+        if (prevSnapshotId && !isFirstSnapshot) {
+          // Delete the previous snapshot's seat_states - we only keep first and last
+          await client.query(
+            `DELETE FROM seat_states WHERE snapshot_id = $1;`,
+            [prevSnapshotId]
+          );
+        }
       }
 
       // 8. Compute and persist seat transitions if previous snapshot existed
+      // Note: detailed_transitions is written but never read - write empty array to save space
       if (prevSnapshotId && prevCollectedAt) {
         const currCollectedAt = new Date(snap.collected_at);
         const deltaMs = Math.max(1, currCollectedAt.getTime() - new Date(prevCollectedAt).getTime());
@@ -961,7 +978,7 @@ export async function persistSingleSession(
             newlySafety,
             otherChanges,
             velocityProxy,
-            JSON.stringify(transitionEvents),
+            '[]',  // detailed_transitions is never read; write empty array to save space
           ]
         );
       }

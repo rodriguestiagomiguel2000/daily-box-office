@@ -1141,22 +1141,25 @@ apiRouter.get("/sessions/:id/seat-map", async (req, res) => {
     const sess = sessionRes.rows[0];
 
     // 2. Find last seat_snapshot with physical seat_states for this session
+    // Always prefer the latest available map (fixes midnight-edge case where overnight purge
+    // could have removed the last capture of a session spanning midnight)
     let snapshotRes;
     if (requestedDate) {
       snapshotRes = await query(
-        `SELECT ss.* FROM seat_snapshots ss 
-         WHERE ss.session_id = $1 
+        `SELECT ss.* FROM seat_snapshots ss
+         WHERE ss.session_id = $1
            AND (DATE(ss.collected_at AT TIME ZONE 'Europe/Lisbon')::text = $2 OR DATE(ss.collected_at)::text = $2)
            AND EXISTS (SELECT 1 FROM seat_states st WHERE st.snapshot_id = ss.id)
          ORDER BY ss.collected_at DESC LIMIT 1;`,
         [sessionId, requestedDate]
       );
     }
-    
+
+    // Fallback to latest available map regardless of date (handles midnight-edge and purged dates)
     if (!snapshotRes || snapshotRes.rows.length === 0) {
       snapshotRes = await query(
-        `SELECT ss.* FROM seat_snapshots ss 
-         WHERE ss.session_id = $1 
+        `SELECT ss.* FROM seat_snapshots ss
+         WHERE ss.session_id = $1
            AND EXISTS (SELECT 1 FROM seat_states st WHERE st.snapshot_id = ss.id)
          ORDER BY ss.collected_at DESC LIMIT 1;`,
         [sessionId]
@@ -1535,6 +1538,21 @@ apiRouter.post("/collector/cron", async (req, res) => {
     executeCollectionRun({ triggerSource: "CRON", runId }).catch((err) => {
       console.error("Background run error:", err);
     });
+
+    // Trigger retention purge during overnight maintenance window (03:00-05:00 Lisbon time)
+    // This replaces the scheduler-based purge which doesn't run in production
+    const lisbonHour = parseInt(
+      new Intl.DateTimeFormat("en-US", { timeZone: "Europe/Lisbon", hour: "numeric", hour12: false }).format(new Date()),
+      10
+    );
+    if (lisbonHour >= 3 && lisbonHour <= 5) {
+      console.log(`[CRON] Overnight maintenance window (Lisbon hour ${lisbonHour}): triggering 45-day retention purge...`);
+      // Import executeRetentionPurge dynamically to avoid circular deps
+      const { executeRetentionPurge } = await import("./retention");
+      executeRetentionPurge({ retentionDays: 45 }).catch((err) => {
+        console.error("[CRON] Error executing overnight retention purge:", err);
+      });
+    }
 
     return res.status(200).json({
       success: true,

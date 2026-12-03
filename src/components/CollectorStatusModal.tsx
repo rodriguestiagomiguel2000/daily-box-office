@@ -61,7 +61,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
               <span>Collector Telemetry & Persistent Storage</span>
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Automated 20-minute background collector worker & Neon PostgreSQL database metrics
+              Hourly background collector worker (09:00–02:00 Lisbon) & Neon PostgreSQL database metrics
             </p>
           </div>
           <button
@@ -91,11 +91,11 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
                         Persistent Upstream Schedule Discovery Failure
                       </h3>
                       <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 font-mono">
-                        {persistentFailures.length} format{persistentFailures.length > 1 ? "s" : ""} affected (&ge;6 consecutive runs)
+                        {persistentFailures.length} format{persistentFailures.length > 1 ? "s" : ""} affected (&ge;6 consecutive hourly runs)
                       </span>
                     </div>
                     <p className="text-xs text-rose-200/90 mt-1 leading-relaxed">
-                      The NOS origin server has repeatedly returned HTTP 500 error responses for specific movie format timetable aggregators across consecutive runs. Cache-busting retry was attempted and origin continues to fail. This indicates an invalid or unconfigured schedule aggregator on NOS origin servers, not a transient network timeout.
+                      The NOS origin server has repeatedly returned HTTP 500 error responses for specific movie format timetable aggregators across consecutive hourly runs. Cache-busting retry was attempted and origin continues to fail. This indicates an invalid or unconfigured schedule aggregator on NOS origin servers, not a transient network timeout.
                     </p>
                   </div>
                 </div>
@@ -103,9 +103,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
 
               <div className="space-y-3 pt-1">
                 {persistentFailures.map((pf) => {
-                  const approxHours = ((pf.consecutive_failures * 20) / 60).toFixed(
-                    (pf.consecutive_failures * 20) % 60 === 0 ? 0 : 1
-                  );
+                  const approxHours = pf.consecutive_failures; // 1 run = 1 hour
                   return (
                     <div
                       key={pf.format_external_id}
@@ -117,7 +115,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
                             {pf.movie_title}
                           </span>
                           <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-rose-900/60 text-rose-300 border border-rose-700">
-                            {approxHours}h+ ({pf.consecutive_failures} consecutive runs)
+                            {approxHours}h+ ({pf.consecutive_failures} consecutive hourly runs)
                           </span>
                         </div>
                         <span className="text-[11px] text-slate-400 font-mono select-all">
@@ -308,7 +306,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
               <div className="text-2xl font-bold text-slate-100">
                 {totals.snapshots.toLocaleString()}
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">Immutable historical records (20m cadence)</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Immutable historical records (hourly cadence)</div>
             </div>
 
             <div className="bg-slate-800/60 border border-slate-700/60 p-4 rounded-xl">
@@ -326,7 +324,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
               <div className="text-2xl font-bold text-cyan-300">
                 {totals.individual_seat_states.toLocaleString()}
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">Detailed seat-maps (~2h split cadence)</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Detailed seat-maps (~2h split cadence, 1st+last kept)</div>
             </div>
 
             <div className="bg-slate-800/60 border border-slate-700/60 p-4 rounded-xl">
@@ -350,7 +348,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
                   <span>Scheduled Collection Worker</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Periodically queries active OutSystems sessions to snapshot physical seating maps.
+                  Hourly cron queries active OutSystems sessions (09:00–02:00 Lisbon) to snapshot physical seating maps.
                 </p>
               </div>
 
@@ -385,19 +383,10 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
               <div>
                 <span className="text-slate-400">Interval:</span>
                 <div className="flex items-center space-x-1 mt-1">
-                  {[5, 15, 20, 30, 60].map((mins) => (
-                    <button
-                      key={mins}
-                      onClick={() => onUpdateConfig(mins)}
-                      className={`px-2 py-1 rounded text-xs font-mono font-medium ${
-                        scheduler?.intervalMinutes === mins
-                          ? "bg-amber-500 text-slate-950 font-bold"
-                          : "bg-slate-800 text-slate-300 hover:bg-slate-700"
-                      }`}
-                    >
-                      {mins}m
-                    </button>
-                  ))}
+                  <span className="px-2 py-1 rounded text-xs font-mono font-bold bg-amber-500 text-slate-950 border border-amber-500/30">
+                    Hourly
+                  </span>
+                  <span className="text-[10px] text-slate-500 ml-1">(Render Cron)</span>
                 </div>
               </div>
 
@@ -431,7 +420,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
             <div className="text-[11px] text-slate-400 bg-slate-900/50 p-2.5 rounded-lg border border-slate-800/40 flex items-center space-x-2">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
               <span>
-                <strong>Approximate time:</strong> background execution may show a slight delay of a few minutes relative to the exact scheduled time.
+                <strong>Hourly cadence:</strong> Render Cron executes at the top of each hour (09:00–02:00 Lisbon). Background execution may show a slight delay of a few minutes.
               </span>
             </div>
           </div>
@@ -522,7 +511,7 @@ export const CollectorStatusModal: React.FC<CollectorStatusModalProps> = ({
                   <span>Format Discovery Health Matrix</span>
                 </h3>
                 <span className="text-[11px] text-slate-400">
-                  Persistent upstream alert threshold: &ge;6 consecutive runs (~2 hours)
+                  Persistent upstream alert threshold: &ge;6 consecutive hourly runs (~6 hours)
                 </span>
               </div>
 

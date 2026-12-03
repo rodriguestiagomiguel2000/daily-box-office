@@ -114,19 +114,20 @@ export const TrackedMoviesView: React.FC<TrackedMoviesViewProps> = ({
         <div>
           <h1 className="text-xl font-bold text-slate-100">Tracked Theatrical Titles</h1>
           <p className="text-sm text-slate-400">
-            Real-time physical seat telemetry and latest snapshot aggregation
+            Real-time physical seat telemetry • Hourly collection sweeps (09:00–02:00 Lisbon)
           </p>
         </div>
 
         <div className="flex items-center gap-4">
           <div
             id="next-run-badge"
-            title="Approximate time: Background cron execution may run a few minutes after the scheduled time."
+            title="Hourly cron runs between 09:00–02:00 Lisbon. Background execution may run a few minutes after the scheduled hour."
             className="flex items-center space-x-1.5 text-xs text-slate-400"
           >
             <Clock className="w-3.5 h-3.5 text-amber-500" />
-            <span className="font-medium text-slate-300">Next run:</span>
+            <span className="font-medium text-slate-300">Next hourly run:</span>
             <span className="text-amber-300 font-semibold">{nextRunText || "..."}</span>
+            <span className="px-1.5 py-0.5 text-[10px] font-mono bg-amber-500/10 text-amber-400 border border-amber-500/20 rounded">Hourly</span>
           </div>
 
           <div className="flex items-center gap-3">

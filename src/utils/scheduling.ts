@@ -2,21 +2,21 @@ export const getNextScheduledTime = (): Date => {
   const now = new Date();
   const scanTime = new Date(now.getTime());
   scanTime.setUTCSeconds(0, 0);
+  scanTime.setUTCMinutes(0, 0, 0); // Round to hour boundary
 
-  // Scan forward up to 24 hours to find the next valid 15-minute slot matching UTC hours 8-23 or 0-1
-  for (let i = 0; i < 2000; i++) {
-    scanTime.setUTCMinutes(scanTime.getUTCMinutes() + 1);
+  // Scan forward up to 24 hours to find the next valid hourly slot (UTC hours 8-23 or 0-1)
+  // These correspond to Lisbon 09:00-02:00 (session hours)
+  for (let i = 0; i < 24; i++) {
+    scanTime.setUTCHours(scanTime.getUTCHours() + 1);
     const utcHour = scanTime.getUTCHours();
-    const utcMin = scanTime.getUTCMinutes();
 
     const isValidHour = (utcHour >= 8 && utcHour <= 23) || (utcHour >= 0 && utcHour <= 1);
-    const isValidMin = utcMin % 15 === 0;
 
-    if (isValidHour && isValidMin) {
+    if (isValidHour) {
       return scanTime;
     }
   }
-  return new Date(now.getTime() + 15 * 60 * 1000);
+  return new Date(now.getTime() + 60 * 60 * 1000);
 };
 
 export const formatToPortugal = (date: Date): string => {

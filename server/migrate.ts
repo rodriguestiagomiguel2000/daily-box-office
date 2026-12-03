@@ -191,7 +191,7 @@ export async function runMigrations(): Promise<void> {
 
     -- Phase 5 Additive room_seat_id foreign key on seat_states
     ALTER TABLE seat_states ADD COLUMN IF NOT EXISTS room_seat_id BIGINT;
-    CREATE INDEX IF NOT EXISTS idx_seat_states_room_seat_id ON seat_states(room_seat_id);
+    -- idx_seat_states_room_seat_id removed: not used by any query, saves space and write overhead
 
     -- 8. Seat Transitions
     CREATE TABLE IF NOT EXISTS seat_transitions (
