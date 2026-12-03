@@ -55,7 +55,8 @@ export const Header: React.FC<HeaderProps> = ({
   activeView,
 }) => {
   const isCollecting = status?.scheduler?.isCollecting || isTriggering;
-  const intervalMins = status?.scheduler?.intervalMinutes || 20;
+  // Backend scheduler still reports intervalMinutes (default 20), but production uses hourly Render Cron
+  const intervalDisplay = "Hourly";
   const nextRunFormatted = formatNextRunTime(status?.scheduler?.nextRunTime);
   const hasPersistentFailures = (status?.format_health || []).some((f) => f.consecutive_failures >= 6);
 
@@ -244,7 +245,7 @@ export const Header: React.FC<HeaderProps> = ({
             <div className="flex items-center space-x-1.5 px-2 py-0.5 rounded bg-slate-950/80 border border-slate-800">
               <Clock className="w-3 h-3 text-amber-400" />
               <span>
-                Interval: <strong className="text-slate-200 font-mono">{intervalMins}m</strong>
+                Interval: <strong className="text-slate-200 font-mono">{intervalDisplay}</strong>
               </span>
             </div>
 
