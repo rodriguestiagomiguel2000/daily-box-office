@@ -11,9 +11,23 @@ if (!connectionString) {
   console.warn("DATABASE_URL is not set. Database persistence will be unavailable until configured.");
 }
 
+// Ensure modern SSL mode (verify-full) for Neon - avoids deprecation warning
+// If user already has sslmode in URL, respect it; otherwise default to verify-full for production
+const needsSsl = connectionString && !connectionString.includes("localhost");
+let sslConfig: false | object = false;
+if (needsSsl) {
+  // Check if sslmode is already in URL
+  const hasSslMode = /[?&]sslmode=/.test(connectionString);
+  if (hasSslMode) {
+    sslConfig = { rejectUnauthorized: false }; // Let URL params handle it
+  } else {
+    sslConfig = { rejectUnauthorized: true }; // verify-full equivalent
+  }
+}
+
 export const pool = new Pool({
   connectionString,
-  ssl: connectionString?.includes("localhost") ? false : { rejectUnauthorized: false },
+  ssl: sslConfig,
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,

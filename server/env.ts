@@ -24,7 +24,7 @@ export function validateAndGetEnv(): AppEnvConfig {
     COLLECTOR_INTERVAL_MINUTES: !isNaN(parsedInterval) && parsedInterval > 0 ? parsedInterval : 20,
     ENABLE_IN_MEMORY_SCHEDULER: process.env.ENABLE_IN_MEMORY_SCHEDULER === "true",
     NODE_ENV: process.env.NODE_ENV || "development",
-    PORT: 3000,
+    PORT: process.env.PORT ? parseInt(process.env.PORT, 10) : 3000,
     APP_URL: process.env.APP_URL?.trim() || undefined,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY?.trim() || undefined,
   };
