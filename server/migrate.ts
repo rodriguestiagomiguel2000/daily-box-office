@@ -97,6 +97,10 @@ export async function runMigrations(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_sessions_movie_starts ON sessions(movie_id, starts_at);
     CREATE INDEX IF NOT EXISTS idx_sessions_movie_opdate ON sessions(movie_id, operational_date);
     CREATE INDEX IF NOT EXISTS idx_sessions_opdate_movie_cinema ON sessions(operational_date, movie_id, cinema_id);
+    -- Composite index for dashboard summary: active current/future sessions by movie
+    CREATE INDEX IF NOT EXISTS idx_sessions_movie_active_starts ON sessions(movie_id, active, starts_at);
+    -- For seat-map and session detail queries
+    CREATE INDEX IF NOT EXISTS idx_sessions_movie_active ON sessions(movie_id, active);
 
     -- 5. Collection Runs
     CREATE TABLE IF NOT EXISTS collection_runs (
@@ -192,6 +196,8 @@ export async function runMigrations(): Promise<void> {
     -- Phase 5 Additive room_seat_id foreign key on seat_states
     ALTER TABLE seat_states ADD COLUMN IF NOT EXISTS room_seat_id BIGINT;
     -- idx_seat_states_room_seat_id removed: not used by any query, saves space and write overhead
+    -- Index on seat_states(session_id) for seat-map queries (last available map per session)
+    CREATE INDEX IF NOT EXISTS idx_seat_states_session_id ON seat_states(session_id);
 
     -- 8. Seat Transitions
     CREATE TABLE IF NOT EXISTS seat_transitions (
@@ -329,6 +335,8 @@ export async function runMigrations(): Promise<void> {
     );
     ALTER TABLE room_structural_blocks ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ NULL;
     CREATE INDEX IF NOT EXISTS idx_room_structural_blocks_room ON room_structural_blocks(theater_room_uuid);
+    -- Composite index for date-range queries (seat-map, session detail, dashboard)
+    CREATE INDEX IF NOT EXISTS idx_room_structural_blocks_room_dates ON room_structural_blocks(theater_room_uuid, first_observed_at, removed_at);
 
     CREATE TABLE IF NOT EXISTS room_structural_blocks_meta (
       id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),

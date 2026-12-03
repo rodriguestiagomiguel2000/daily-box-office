@@ -521,27 +521,36 @@ apiRouter.post("/movies/resync", async (req, res) => {
 });
 
 // Summary dashboard metrics for all tracked movies (Based on CURRENT/FUTURE sessions only)
+// Optimized: Single query with CTEs instead of N+1 per movie
 apiRouter.get("/dashboard/summary", async (req, res) => {
   try {
-    // 1. Get all currently effectively active canonical tracked movies
-    const moviesRes = await query(
-      `SELECT * FROM movies 
-       WHERE tracking_enabled = true 
-         AND merged_into_movie_id IS NULL
-         AND (tracking_end_date IS NULL OR tracking_end_date >= TO_CHAR((NOW() AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD')::date)
-       ORDER BY title ASC;`
-    );
-    const trackedMovies = moviesRes.rows;
-
-    const summaryList = [];
-
-    for (const movie of trackedMovies) {
-      // 2. Query latest snapshot per CURRENT/FUTURE active session for this movie (starts_at >= NOW() - 30 minutes)
-      const latestSnapshotsRes = await query(
-        `SELECT DISTINCT ON (s.id)
-          s.id as session_id,
-          s.cinema_id,
-          s.format,
+    // Single consolidated query using CTEs
+    const summaryRes = await query(`
+      WITH active_movies AS (
+        SELECT id, external_id, title, poster_url, duration, age_rating, release_date,
+               tracking_enabled, tracking_end_date, last_schedule_discovery_success_at
+        FROM movies
+        WHERE tracking_enabled = true
+          AND merged_into_movie_id IS NULL
+          AND (tracking_end_date IS NULL OR tracking_end_date >= TO_CHAR((NOW() AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD')::date)
+      ),
+      current_sessions AS (
+        SELECT s.id as session_id, s.movie_id, s.cinema_id, s.format, s.operational_date,
+               r.external_id as room_external_id
+        FROM sessions s
+        LEFT JOIN rooms r ON s.room_id = r.id
+        WHERE s.active = true
+          AND (s.starts_at IS NULL OR s.starts_at >= NOW() - INTERVAL '30 minutes')
+          AND s.movie_id IN (SELECT id FROM active_movies)
+      ),
+      latest_snapshots AS (
+        SELECT DISTINCT ON (cs.session_id)
+          cs.session_id,
+          cs.movie_id,
+          cs.cinema_id,
+          cs.format,
+          cs.operational_date,
+          cs.room_external_id,
           ss.id as snapshot_id,
           ss.collected_at,
           ss.total_seats,
@@ -553,124 +562,157 @@ apiRouter.get("/dashboard/summary", async (req, res) => {
           ss.occupancy_proxy,
           ss.invariant_valid,
           COALESCE(sb.blocked_count, 0)::int as structural_blocked_seats
-         FROM sessions s
-         JOIN seat_snapshots ss ON ss.session_id = s.id
-         LEFT JOIN rooms r ON s.room_id = r.id
-         LEFT JOIN LATERAL (
-           SELECT COUNT(*)::int as blocked_count
-           FROM room_structural_blocks rsb
-           WHERE rsb.theater_room_uuid = r.external_id
-             AND rsb.first_observed_at::date <= NULLIF(s.operational_date, '')::date
-             AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(s.operational_date, '')::date)
-         ) sb ON true
-         WHERE s.movie_id = $1 
-           AND s.active = true 
-           AND (s.starts_at IS NULL OR s.starts_at >= NOW() - INTERVAL '30 minutes')
-         ORDER BY s.id, ss.collected_at DESC;`,
-        [movie.id]
-      );
+        FROM current_sessions cs
+        JOIN seat_snapshots ss ON ss.session_id = cs.session_id
+        LEFT JOIN LATERAL (
+          SELECT COUNT(*)::int as blocked_count
+          FROM room_structural_blocks rsb
+          WHERE rsb.theater_room_uuid = cs.room_external_id
+            AND rsb.first_observed_at::date <= NULLIF(cs.operational_date, '')::date
+            AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(cs.operational_date, '')::date)
+        ) sb ON true
+        ORDER BY cs.session_id, ss.collected_at DESC
+      ),
+      latest_transitions AS (
+        SELECT DISTINCT ON (session_id)
+          session_id,
+          newly_unavailable,
+          newly_available,
+          sales_velocity_proxy
+        FROM seat_transitions
+        WHERE session_id IN (SELECT session_id FROM latest_snapshots)
+        ORDER BY session_id, transition_timestamp DESC
+      ),
+      session_prices AS (
+        SELECT session_id, ticket_type, price, is_default, seats_count
+        FROM session_ticket_prices
+        WHERE session_id IN (SELECT session_id FROM latest_snapshots)
+          AND price > 0
+      )
+      SELECT
+        am.id as movie_id,
+        am.external_id,
+        am.title,
+        am.poster_url,
+        am.duration,
+        am.age_rating,
+        am.release_date,
+        am.tracking_enabled,
+        am.tracking_end_date,
+        am.last_schedule_discovery_success_at,
+        COUNT(DISTINCT ls.session_id) as sessions_count,
+        COUNT(DISTINCT ls.cinema_id) as cinemas_count,
+        COALESCE(SUM(ls.sellable_seats), 0) as total_sellable_capacity,
+        COALESCE(SUM(ls.available_seats), 0) as total_available_seats,
+        COALESCE(SUM(GREATEST(0, ls.unavailable_seats - ls.structural_blocked_seats)), 0) as total_unavailable_seats,
+        COALESCE(SUM(ls.safety_seats), 0) as total_safety_seats,
+        MAX(ls.collected_at) as latest_collection_time,
+        COALESCE(SUM(lt.newly_unavailable), 0) as newly_unavailable_delta,
+        COALESCE(SUM(lt.newly_available), 0) as newly_available_delta,
+        COALESCE(SUM(lt.sales_velocity_proxy), 0) as total_velocity
+      FROM active_movies am
+      LEFT JOIN latest_snapshots ls ON ls.movie_id = am.id
+      LEFT JOIN latest_transitions lt ON lt.session_id = ls.session_id
+      GROUP BY am.id, am.external_id, am.title, am.poster_url, am.duration, am.age_rating, am.release_date,
+               am.tracking_enabled, am.tracking_end_date, am.last_schedule_discovery_success_at
+      ORDER BY am.title ASC;
+    `);
 
-      const latestSnapshots = latestSnapshotsRes.rows;
-      const uniqueCinemas = new Set(latestSnapshots.map((r) => r.cinema_id));
-      const sessionsCount = latestSnapshots.length;
+    // Fetch prices for revenue calculation (single query for all sessions)
+    const sessionIds = summaryRes.rows
+      .flatMap(r => r.sessions_count > 0 ? [] : []) // placeholder, we need actual session IDs
+      // Actually we need session IDs from latest_snapshots - let's get them in a separate query
+      ;
 
-      let totalSellable = 0;
-      let totalAvailable = 0;
-      let totalUnavailable = 0;
-      let totalSafety = 0;
-      let latestCollectedAt: Date | null = null;
+    // Get all session IDs for price lookup
+    const sessionIdsRes = await query(`
+      SELECT DISTINCT ON (s.id) s.id as session_id, s.movie_id
+      FROM sessions s
+      JOIN seat_snapshots ss ON ss.session_id = s.id
+      WHERE s.active = true
+        AND (s.starts_at IS NULL OR s.starts_at >= NOW() - INTERVAL '30 minutes')
+        AND s.movie_id IN (SELECT id FROM movies WHERE tracking_enabled = true AND merged_into_movie_id IS NULL
+                           AND (tracking_end_date IS NULL OR tracking_end_date >= TO_CHAR((NOW() AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD')::date))
+      ORDER BY s.id, ss.collected_at DESC
+    `);
+    const allSessionIds = sessionIdsRes.rows.map(r => r.session_id);
+    const sessionToMovie = new Map(sessionIdsRes.rows.map(r => [r.session_id, r.movie_id]));
 
-      for (const snap of latestSnapshots) {
-        const blocked = Number(snap.structural_blocked_seats || 0);
-        const effectiveUnavail = Math.max(0, snap.unavailable_seats - blocked);
-        totalSellable += snap.sellable_seats;
-        totalAvailable += snap.available_seats;
-        totalUnavailable += effectiveUnavail;
-        totalSafety += snap.safety_seats;
-        if (!latestCollectedAt || new Date(snap.collected_at) > latestCollectedAt) {
-          latestCollectedAt = new Date(snap.collected_at);
-        }
-      }
+    const pricesRes = allSessionIds.length > 0 ? await query(
+      `SELECT session_id, ticket_type, price, is_default, seats_count FROM session_ticket_prices
+       WHERE session_id = ANY($1::int[]) AND price > 0;`,
+      [allSessionIds]
+    ) : { rows: [] };
 
-      const overallOccupancyProxy = totalSellable > 0 ? totalUnavailable / totalSellable : 0;
-
-      // 3. Query latest transitions for current sessions
-      let newlyUnavailableDelta = 0;
-      let newlyAvailableDelta = 0;
-      let totalVelocity = 0;
-
-      if (latestSnapshots.length > 0) {
-        const sessionIds = latestSnapshots.map((s) => s.session_id);
-        const transitionsRes = await query(
-          `SELECT DISTINCT ON (session_id)
-            newly_unavailable, newly_available, sales_velocity_proxy
-           FROM seat_transitions
-           WHERE session_id = ANY($1::int[])
-           ORDER BY session_id, transition_timestamp DESC;`,
-          [sessionIds]
-        );
-
-        for (const t of transitionsRes.rows) {
-          newlyUnavailableDelta += t.newly_unavailable || 0;
-          newlyAvailableDelta += t.newly_available || 0;
-          totalVelocity += Number(t.sales_velocity_proxy) || 0;
-        }
-      }
-
-      // 4. Compute Modular Revenue Estimate based on real ticket prices (excluding €0 vouchers)
-      let estimatedRevenue = 0;
-      if (latestSnapshots.length > 0) {
-        const sessionIds = latestSnapshots.map((s) => s.session_id);
-        const pricesRes = await query(
-          `SELECT session_id, ticket_type, price, is_default, seats_count FROM session_ticket_prices
-           WHERE session_id = ANY($1::int[]) AND price > 0;`,
-          [sessionIds]
-        );
-
-        const pricesBySession = new Map<number, any[]>();
-        for (const p of pricesRes.rows) {
-          if (!pricesBySession.has(p.session_id)) {
-            pricesBySession.set(p.session_id, []);
-          }
-          pricesBySession.get(p.session_id)!.push(p);
-        }
-
-        for (const snap of latestSnapshots) {
-          const sPrices = pricesBySession.get(snap.session_id) || [];
-          const avgTicket = resolveSessionUnitPriceJs(snap.format, sPrices);
-          const blocked = Number(snap.structural_blocked_seats || 0);
-          const effectiveUnavail = Math.max(0, snap.unavailable_seats - blocked);
-          estimatedRevenue += effectiveUnavail * avgTicket;
-        }
-      }
-
-      summaryList.push({
-        id: movie.id,
-        external_id: movie.external_id,
-        title: movie.title,
-        poster_url: movie.poster_url,
-        duration: movie.duration,
-        age_rating: movie.age_rating,
-        release_date: movie.release_date,
-        tracking_enabled: movie.tracking_enabled,
-        tracking_end_date: movie.tracking_end_date ? String(movie.tracking_end_date).slice(0, 10) : null,
-        sessions_count: sessionsCount,
-        cinemas_count: uniqueCinemas.size,
-        total_sellable_capacity: totalSellable,
-        available_seats: totalAvailable,
-        unavailable_seats: totalUnavailable,
-        safety_seats: totalSafety,
-        occupancy_proxy: overallOccupancyProxy,
-        newly_unavailable: newlyUnavailableDelta,
-        newly_available: newlyAvailableDelta,
-        sales_velocity_proxy: totalVelocity,
-        estimated_revenue: Math.round(estimatedRevenue * 100) / 100,
-        latest_collection_time: latestCollectedAt ? latestCollectedAt.toISOString() : null,
-        last_schedule_discovery_success_at: movie.last_schedule_discovery_success_at
-          ? new Date(movie.last_schedule_discovery_success_at).toISOString()
-          : null,
-      });
+    const pricesBySession = new Map<number, any[]>();
+    for (const p of pricesRes.rows) {
+      if (!pricesBySession.has(p.session_id)) pricesBySession.set(p.session_id, []);
+      pricesBySession.get(p.session_id)!.push(p);
     }
+
+    // Compute revenue per movie
+    const revenueByMovie = new Map<number, number>();
+    if (allSessionIds.length > 0) {
+      const snapsForRevenue = await query(`
+        SELECT DISTINCT ON (s.id) s.id as session_id, s.movie_id, s.format, ss.unavailable_seats,
+               COALESCE(sb.blocked_count, 0)::int as structural_blocked_seats
+        FROM sessions s
+        JOIN seat_snapshots ss ON ss.session_id = s.id
+        LEFT JOIN rooms r ON s.room_id = r.id
+        LEFT JOIN LATERAL (
+          SELECT COUNT(*)::int as blocked_count
+          FROM room_structural_blocks rsb
+          WHERE rsb.theater_room_uuid = r.external_id
+            AND rsb.first_observed_at::date <= NULLIF(s.operational_date, '')::date
+            AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(s.operational_date, '')::date)
+        ) sb ON true
+        WHERE s.active = true
+          AND (s.starts_at IS NULL OR s.starts_at >= NOW() - INTERVAL '30 minutes')
+          AND s.id = ANY($1::int[])
+        ORDER BY s.id, ss.collected_at DESC
+      `, [allSessionIds]);
+
+      for (const snap of snapsForRevenue.rows) {
+        const sPrices = pricesBySession.get(snap.session_id) || [];
+        const avgTicket = resolveSessionUnitPriceJs(snap.format, sPrices);
+        const blocked = Number(snap.structural_blocked_seats || 0);
+        const effectiveUnavail = Math.max(0, Number(snap.unavailable_seats) - blocked);
+        const rev = effectiveUnavail * avgTicket;
+        revenueByMovie.set(snap.movie_id, (revenueByMovie.get(snap.movie_id) || 0) + rev);
+      }
+    }
+
+    const summaryList = summaryRes.rows.map((row) => {
+      const movieId = Number(row.movie_id);
+      const totalSellable = Number(row.total_sellable_capacity);
+      const totalUnavailable = Number(row.total_unavailable_seats);
+      return {
+        id: movieId,
+        external_id: row.external_id,
+        title: row.title,
+        poster_url: row.poster_url,
+        duration: row.duration,
+        age_rating: row.age_rating,
+        release_date: row.release_date,
+        tracking_enabled: row.tracking_enabled,
+        tracking_end_date: row.tracking_end_date ? String(row.tracking_end_date).slice(0, 10) : null,
+        sessions_count: Number(row.sessions_count),
+        cinemas_count: Number(row.cinemas_count),
+        total_sellable_capacity: totalSellable,
+        available_seats: Number(row.total_available_seats),
+        unavailable_seats: totalUnavailable,
+        safety_seats: Number(row.total_safety_seats),
+        occupancy_proxy: totalSellable > 0 ? totalUnavailable / totalSellable : 0,
+        newly_unavailable: Number(row.newly_unavailable_delta),
+        newly_available: Number(row.newly_available_delta),
+        sales_velocity_proxy: Number(row.total_velocity),
+        estimated_revenue: Math.round((revenueByMovie.get(movieId) || 0) * 100) / 100,
+        latest_collection_time: row.latest_collection_time ? new Date(row.latest_collection_time).toISOString() : null,
+        last_schedule_discovery_success_at: row.last_schedule_discovery_success_at
+          ? new Date(row.last_schedule_discovery_success_at).toISOString()
+          : null,
+      };
+    });
 
     res.json({
       tracked_movies: summaryList,

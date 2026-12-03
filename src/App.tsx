@@ -1,15 +1,17 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, Suspense, lazy } from "react";
 import { Header } from "./components/Header";
 import { TrackedMoviesView } from "./components/TrackedMoviesView";
-import { MovieDetailView } from "./components/MovieDetailView";
-import { TodayLiveBoxOfficeView } from "./components/TodayLiveBoxOfficeView";
-import { DailyBoxOfficeHistoryView } from "./components/DailyBoxOfficeHistoryView";
-import { WeekendBoxOfficeView } from "./components/WeekendBoxOfficeView";
-import { WeeklyBoxOfficeView } from "./components/WeeklyBoxOfficeView";
-import { RawIngestionTab } from "./components/RawIngestionTab";
 import { CatalogModal } from "./components/CatalogModal";
 import { CollectorStatusModal } from "./components/CollectorStatusModal";
 import { TrackedMovieSummary, MovieDetailResponse, CollectorStatusResponse, Movie } from "./types";
+
+// Lazy-loaded views (code-split)
+const MovieDetailView = lazy(() => import("./components/MovieDetailView").then(m => ({ default: m.MovieDetailView })));
+const TodayLiveBoxOfficeView = lazy(() => import("./components/TodayLiveBoxOfficeView").then(m => ({ default: m.TodayLiveBoxOfficeView })));
+const DailyBoxOfficeHistoryView = lazy(() => import("./components/DailyBoxOfficeHistoryView").then(m => ({ default: m.DailyBoxOfficeHistoryView })));
+const WeekendBoxOfficeView = lazy(() => import("./components/WeekendBoxOfficeView").then(m => ({ default: m.WeekendBoxOfficeView })));
+const WeeklyBoxOfficeView = lazy(() => import("./components/WeeklyBoxOfficeView").then(m => ({ default: m.WeeklyBoxOfficeView })));
+const RawIngestionTab = lazy(() => import("./components/RawIngestionTab").then(m => ({ default: m.RawIngestionTab })));
 
 type ActiveDashboardView = "tracked" | "today-live" | "daily-history" | "weekend-history" | "weekly-history" | "raw-ingestion";
 
@@ -332,6 +334,11 @@ export function App() {
 
       {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        <Suspense fallback={
+          <div className="flex items-center justify-center h-64">
+            <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-amber-500"></div>
+          </div>
+        }>
         {selectedMovieId && movieDetail ? (
           <MovieDetailView
             data={movieDetail}
@@ -421,6 +428,7 @@ export function App() {
             isLoading={isLoadingSummary}
           />
         )}
+        </Suspense>
       </main>
 
       {/* Catalog Modal */}
