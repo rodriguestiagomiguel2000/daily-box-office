@@ -148,6 +148,8 @@ export async function runMigrations(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_seat_snapshots_session_collected ON seat_snapshots(session_id, collected_at DESC);
     CREATE INDEX IF NOT EXISTS idx_seat_snapshots_run_id ON seat_snapshots(collection_run_id);
+    -- Índice adicional para queries LATERAL (Today, presale, detail)
+    CREATE INDEX IF NOT EXISTS idx_seat_snapshots_session_id ON seat_snapshots(session_id);
 
     -- 7. Individual Physical Seat States
     CREATE TABLE IF NOT EXISTS seat_states (
@@ -216,6 +218,8 @@ export async function runMigrations(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_seat_transitions_session_ts ON seat_transitions(session_id, transition_timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_seat_transitions_curr_snap ON seat_transitions(curr_snapshot_id);
+    -- Índice para queries de hourly transitions (Today)
+    CREATE INDEX IF NOT EXISTS idx_seat_transitions_timestamp ON seat_transitions(transition_timestamp);
 
     -- 9. Session Ticket Prices
     CREATE TABLE IF NOT EXISTS session_ticket_prices (

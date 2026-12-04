@@ -2834,33 +2834,41 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
       { hour: 1, label: "01:00 (+1d)" },
     ];
 
-    // 1. Query today's active sessions, admissions, revenue, structural blocks, active cinemas
-    // Reusing the canonical getSessionPricesSqlCte() and room_structural_blocks join
+    // 1. Query today's active sessions with LATERAL for better performance
     const sessionsRes = await query(`
-      WITH session_latest AS (
-        SELECT DISTINCT ON (s.id)
-          s.id as session_id,
-          s.movie_id,
-          s.cinema_id,
-          s.format,
-          s.starts_at,
+      WITH relevant_sessions AS (
+        SELECT s.id, s.movie_id, s.cinema_id, s.format, s.starts_at, s.operational_date, s.room_id
+        FROM sessions s
+        WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1)
+      ),
+      session_latest AS (
+        SELECT
+          rs.id as session_id,
+          rs.movie_id,
+          rs.cinema_id,
+          rs.format,
+          rs.starts_at,
           ss.collected_at,
           ss.sellable_seats,
           ss.available_seats,
           ss.unavailable_seats,
           COALESCE(sb.blocked_count, 0)::int as structural_blocked_seats
-        FROM sessions s
-        JOIN seat_snapshots ss ON ss.session_id = s.id
-        LEFT JOIN rooms r ON s.room_id = r.id
+        FROM relevant_sessions rs
+        JOIN LATERAL (
+          SELECT collected_at, sellable_seats, available_seats, unavailable_seats
+          FROM seat_snapshots
+          WHERE session_id = rs.id
+          ORDER BY collected_at DESC
+          LIMIT 1
+        ) ss ON true
+        LEFT JOIN rooms r ON rs.room_id = r.id
         LEFT JOIN LATERAL (
           SELECT COUNT(*)::int as blocked_count
           FROM room_structural_blocks rsb
           WHERE rsb.theater_room_uuid = r.external_id
-            AND rsb.first_observed_at::date <= NULLIF(s.operational_date, '')::date
-            AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(s.operational_date, '')::date)
+            AND rsb.first_observed_at::date <= NULLIF(rs.operational_date, '')::date
+            AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(rs.operational_date, '')::date)
         ) sb ON true
-        WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1)
-        ORDER BY s.id, ss.collected_at DESC
       ),
       ${getSessionPricesSqlCte()}
       SELECT
@@ -2967,17 +2975,21 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     }
     markStage("yesterdayComparison");
 
-    // 4. Query hourly transitions across active movies for the 09:00-02:00 open cinema window
+    // 4. Query hourly transitions with simplified price lookup (faster than full CTE)
     const hourlyTransRes = await query(`
-      WITH ${getSessionPricesSqlCte()}
       SELECT
         s.movie_id,
         EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
         COALESCE(SUM(st.newly_unavailable - st.newly_available), 0)::int as net_tickets,
-        COALESCE(SUM((st.newly_unavailable - st.newly_available) * sp.resolved_unit_price), 0.0)::numeric as net_revenue
+        COALESCE(SUM((st.newly_unavailable - st.newly_available) * COALESCE(sp.price, 8.75)), 0.0)::numeric as net_revenue
       FROM seat_transitions st
       JOIN sessions s ON st.session_id = s.id
-      LEFT JOIN session_prices sp ON s.id = sp.session_id
+      LEFT JOIN LATERAL (
+        SELECT price FROM session_ticket_prices
+        WHERE session_id = s.id AND price > 0
+        ORDER BY is_default DESC, collected_at DESC
+        LIMIT 1
+      ) sp ON true
       WHERE s.movie_id = ANY($1::int[])
         AND (
           st.transition_timestamp >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
