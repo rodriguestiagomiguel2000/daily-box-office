@@ -2975,29 +2975,25 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     }
     markStage("yesterdayComparison");
 
-    // 4. Query hourly transitions with simplified price lookup (faster than full CTE)
+    // 4. Query hourly transitions - simplified version without price join for speed
     const hourlyTransRes = await query(`
       SELECT
         s.movie_id,
         EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
-        COALESCE(SUM(st.newly_unavailable - st.newly_available), 0)::int as net_tickets,
-        COALESCE(SUM((st.newly_unavailable - st.newly_available) * COALESCE(sp.price, 8.75)), 0.0)::numeric as net_revenue
+        COALESCE(SUM(st.newly_unavailable - st.newly_available), 0)::int as net_tickets
       FROM seat_transitions st
       JOIN sessions s ON st.session_id = s.id
-      LEFT JOIN LATERAL (
-        SELECT price FROM session_ticket_prices
-        WHERE session_id = s.id AND price > 0
-        ORDER BY is_default DESC, collected_at DESC
-        LIMIT 1
-      ) sp ON true
       WHERE s.movie_id = ANY($1::int[])
-        AND (
-          st.transition_timestamp >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
-          AND st.transition_timestamp < ((($2::date + 1)::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
-        )
+        AND st.transition_timestamp >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
+        AND st.transition_timestamp < ((($2::date + 1)::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
       GROUP BY s.movie_id, lisbon_hour;
     `, [movieIds, todayStr]);
     markStage("hourlyTransitions");
+
+    console.log(`[Today] Hourly transitions query returned ${hourlyTransRes.rows.length} rows for ${movieIds.length} movies on ${todayStr}`);
+    if (hourlyTransRes.rows.length > 0) {
+      console.log(`[Today] Sample transition:`, hourlyTransRes.rows[0]);
+    }
 
     // Map: hour -> { tickets, revenue, byMovie: Map<movieId, { tickets, revenue }> }
     const hourMap = new Map<number, { tickets: number; revenue: number; byMovie: Map<number, { tickets: number; revenue: number }> }>();
