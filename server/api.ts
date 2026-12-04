@@ -2514,26 +2514,34 @@ apiRouter.get("/movies/:id/hourly-breakdown", async (req, res) => {
       const baselineSeats = parseInt(baselineRes.rows[0]?.baseline_seats, 10) || 0;
       const baselineRevenue = parseFloat(baselineRes.rows[0]?.baseline_revenue) || 0.0;
 
-      // 3. Fetch hourly seat transitions with both NET and GROSS metrics
+      // 3. Calculate hourly sales from seat_snapshots (unavailable_seats deltas per hour)
+      // This works even when seat_transitions are zero (no per-seat changes detected)
       const transRes = await query(
-        `WITH ${getSessionPricesSqlCte()}
-        SELECT 
-          EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
-          COALESCE(SUM(st.newly_unavailable), 0)::int as gross_tickets,
-          COALESCE(SUM(st.newly_unavailable * sp.resolved_unit_price), 0.0)::numeric as gross_revenue,
-          COALESCE(SUM(st.newly_available), 0)::int as returns_tickets,
-          COALESCE(SUM(st.newly_available * sp.resolved_unit_price), 0.0)::numeric as returns_revenue,
-          COALESCE(SUM(st.newly_unavailable - st.newly_available), 0)::int as net_tickets,
-          COALESCE(SUM((st.newly_unavailable - st.newly_available) * sp.resolved_unit_price), 0.0)::numeric as net_revenue
-        FROM seat_transitions st
-        JOIN sessions s ON st.session_id = s.id
-        LEFT JOIN session_prices sp ON s.id = sp.session_id
-        WHERE s.movie_id = $1 
-          AND (
-            st.transition_timestamp >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
-            AND st.transition_timestamp < ((($2::date + 1)::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
-          )
-        GROUP BY lisbon_hour;`,
+        `WITH hourly_occupancy AS (
+          SELECT
+            EXTRACT(HOUR FROM ss.collected_at AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
+            DATE_TRUNC('hour', ss.collected_at AT TIME ZONE 'Europe/Lisbon') as hour_bucket,
+            SUM(ss.unavailable_seats) as total_unavailable
+          FROM seat_snapshots ss
+          JOIN sessions s ON ss.session_id = s.id
+          WHERE s.movie_id = $1
+            AND ss.collected_at >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
+            AND ss.collected_at < ((($2::date + 1)::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
+          GROUP BY lisbon_hour, hour_bucket
+        ),
+        with_lag AS (
+          SELECT
+            lisbon_hour,
+            total_unavailable,
+            LAG(total_unavailable) OVER (ORDER BY hour_bucket) as prev_unavailable
+          FROM hourly_occupancy
+        )
+        SELECT
+          lisbon_hour,
+          GREATEST(0, total_unavailable - COALESCE(prev_unavailable, 0))::int as tickets_sold,
+          GREATEST(0, total_unavailable - COALESCE(prev_unavailable, 0)) * 8.75 as estimated_revenue
+        FROM with_lag
+        WHERE total_unavailable > COALESCE(prev_unavailable, 0);`,
         [movieId, d]
       );
 
@@ -2558,32 +2566,26 @@ apiRouter.get("/movies/:id/hourly-breakdown", async (req, res) => {
       let peakRevenue = 0;
 
       for (const r of transRes.rows) {
-        const grossT = parseInt(r.gross_tickets, 10) || 0;
-        const grossR = parseFloat(r.gross_revenue) || 0;
-        const retT = parseInt(r.returns_tickets, 10) || 0;
-        const retR = parseFloat(r.returns_revenue) || 0;
-        const netT = parseInt(r.net_tickets, 10) || 0;
-        const netR = parseFloat(r.net_revenue) || 0;
+        const ticketsSold = parseInt(r.tickets_sold, 10) || 0;
+        const revenue = parseFloat(r.estimated_revenue) || 0;
 
         transMap.set(r.lisbon_hour, {
-          gross_tickets: grossT,
-          gross_revenue: grossR,
-          returns_tickets: retT,
-          returns_revenue: retR,
-          net_tickets: netT,
-          net_revenue: netR,
+          gross_tickets: ticketsSold,
+          gross_revenue: revenue,
+          returns_tickets: 0,
+          returns_revenue: 0,
+          net_tickets: ticketsSold,
+          net_revenue: revenue,
         });
 
-        totalGrossTickets += grossT;
-        totalGrossRev += grossR;
-        totalReturnsTickets += retT;
-        totalReturnsRev += retR;
-        totalNetTickets += netT;
-        totalNetRev += netR;
+        totalGrossTickets += ticketsSold;
+        totalGrossRev += revenue;
+        totalNetTickets += ticketsSold;
+        totalNetRev += revenue;
 
-        if (netT > peakTickets) {
-          peakTickets = netT;
-          peakRevenue = netR;
+        if (ticketsSold > peakTickets) {
+          peakTickets = ticketsSold;
+          peakRevenue = revenue;
           const matched = standardHours.find((h) => h.hour === r.lisbon_hour);
           peakHour = matched ? matched.label : `${r.lisbon_hour}:00`;
         }
