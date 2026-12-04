@@ -28,6 +28,7 @@ import {
 import { computeMovieEODForecast, runHistoricalBacktests, getBacktestSummaryMetrics } from "./forecast";
 import { runDiagnostics } from "./diagnostics";
 import { executeRetentionPurge, getGranularTablesBloat } from "./retention";
+import { getCached, setCached, shouldBypassCache } from "./cache";
 
 export const apiRouter = Router();
 
@@ -524,6 +525,14 @@ apiRouter.post("/movies/resync", async (req, res) => {
 // Optimized: Single query with CTEs instead of N+1 per movie
 apiRouter.get("/dashboard/summary", async (req, res) => {
   try {
+    const cacheKey = "dashboard:summary";
+    if (!shouldBypassCache(req)) {
+      const cached = getCached<{ tracked_movies: any[]; total_tracked_movies: number }>(cacheKey);
+      if (cached) {
+        return res.json({ ...cached, scheduler: scheduler.getStatus() });
+      }
+    }
+
     // Single consolidated query using CTEs
     const summaryRes = await query(`
       WITH active_movies AS (
@@ -714,16 +723,66 @@ apiRouter.get("/dashboard/summary", async (req, res) => {
       };
     });
 
-    res.json({
+    const payload = setCached(cacheKey, {
       tracked_movies: summaryList,
       total_tracked_movies: summaryList.length,
-      scheduler: scheduler.getStatus(),
-    });
+    }, 30000);
+    res.json({ ...payload, scheduler: scheduler.getStatus() });
   } catch (err: any) {
     console.error("Error generating dashboard summary:", err);
     res.status(500).json({ error: err.message });
   }
 });
+
+async function getMovieTimeline(sessionIds: number[]) {
+  const timelineRes = await query(
+    `SELECT
+      date_trunc('minute', ss.collected_at) as timeline_time,
+      SUM(GREATEST(0, ss.unavailable_seats - COALESCE(sb.blocked_count, 0))) as total_unavailable,
+      SUM(ss.available_seats) as total_available,
+      SUM(ss.sellable_seats) as total_sellable,
+      COUNT(DISTINCT ss.session_id) as active_sessions,
+      COALESCE(SUM(st.newly_unavailable), 0) as newly_unavailable,
+      COALESCE(SUM(st.newly_available), 0) as newly_available,
+      COALESCE(AVG(st.sales_velocity_proxy), 0) as avg_velocity
+     FROM seat_snapshots ss
+     JOIN sessions s ON ss.session_id = s.id
+     LEFT JOIN rooms r ON s.room_id = r.id
+     LEFT JOIN LATERAL (
+       SELECT COUNT(*)::int as blocked_count
+       FROM room_structural_blocks rsb
+       WHERE rsb.theater_room_uuid = r.external_id
+         AND rsb.first_observed_at::date <= NULLIF(s.operational_date, '')::date
+         AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(s.operational_date, '')::date)
+     ) sb ON true
+     LEFT JOIN seat_transitions st ON st.curr_snapshot_id = ss.id
+     WHERE ss.session_id = ANY($1::int[])
+     GROUP BY date_trunc('minute', ss.collected_at)
+     ORDER BY timeline_time ASC;`,
+    [sessionIds]
+  );
+
+  let runningCumulativeSales = 0;
+  return timelineRes.rows.map((row) => {
+    const sellable = parseInt(row.total_sellable, 10) || 0;
+    const unavail = parseInt(row.total_unavailable, 10) || 0;
+    const newlyUnavail = parseInt(row.newly_unavailable, 10) || 0;
+    runningCumulativeSales += newlyUnavail;
+    return {
+      timestamp: new Date(row.timeline_time).toISOString(),
+      time_label: new Date(row.timeline_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Lisbon" }),
+      total_unavailable: unavail,
+      total_available: parseInt(row.total_available, 10) || 0,
+      total_sellable: sellable,
+      occupancy_proxy: sellable > 0 ? unavail / sellable : 0,
+      newly_unavailable: newlyUnavail,
+      newly_available: parseInt(row.newly_available, 10) || 0,
+      sales_velocity_proxy: parseFloat(row.avg_velocity) || 0,
+      sessions_count: parseInt(row.active_sessions, 10) || 0,
+      cumulative_sales_proxy: runningCumulativeSales,
+    };
+  });
+}
 
 // Movie detailed metrics: Overview (current sessions only), timeline graphs, sessions list, cinema breakdown
 apiRouter.get("/movies/:id/detail", async (req, res) => {
@@ -731,6 +790,13 @@ apiRouter.get("/movies/:id/detail", async (req, res) => {
     const movieId = parseInt(req.params.id, 10);
     if (isNaN(movieId)) {
       return res.status(400).json({ error: "Invalid movie ID" });
+    }
+    const includeTimeline = req.query.timeline !== "false";
+    const timelineOnly = req.query.only === "timeline";
+    const cacheKey = `movie:${movieId}:detail:${includeTimeline}`;
+    if (!timelineOnly && !shouldBypassCache(req)) {
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
     }
 
     // 1. Fetch movie metadata
@@ -777,6 +843,7 @@ apiRouter.get("/movies/:id/detail", async (req, res) => {
     const sessionIds = sessions.map((s) => s.session_id);
 
     if (sessionIds.length === 0) {
+      if (timelineOnly) return res.json({ timeline: [] });
       return res.json({
         movie,
         overview: {
@@ -794,6 +861,10 @@ apiRouter.get("/movies/:id/detail", async (req, res) => {
         sessions: [],
         cinemas: [],
       });
+    }
+
+    if (timelineOnly) {
+      return res.json({ timeline: await getMovieTimeline(sessionIds) });
     }
 
     // 3. Get latest snapshot for each session
@@ -929,59 +1000,11 @@ apiRouter.get("/movies/:id/detail", async (req, res) => {
       estimated_revenue: Math.round(cin.estimated_revenue * 100) / 100,
     }));
 
-    // 6. Timeline history across collection sweeps with cumulative reservation proxy
-    const timelineRes = await query(
-      `SELECT 
-        date_trunc('minute', ss.collected_at) as timeline_time,
-        SUM(GREATEST(0, ss.unavailable_seats - COALESCE(sb.blocked_count, 0))) as total_unavailable,
-        SUM(ss.available_seats) as total_available,
-        SUM(ss.sellable_seats) as total_sellable,
-        COUNT(DISTINCT ss.session_id) as active_sessions,
-        COALESCE(SUM(st.newly_unavailable), 0) as newly_unavailable,
-        COALESCE(SUM(st.newly_available), 0) as newly_available,
-        COALESCE(AVG(st.sales_velocity_proxy), 0) as avg_velocity
-       FROM seat_snapshots ss
-       JOIN sessions s ON ss.session_id = s.id
-       LEFT JOIN rooms r ON s.room_id = r.id
-       LEFT JOIN LATERAL (
-         SELECT COUNT(*)::int as blocked_count
-         FROM room_structural_blocks rsb
-         WHERE rsb.theater_room_uuid = r.external_id
-           AND rsb.first_observed_at::date <= NULLIF(s.operational_date, '')::date
-           AND (rsb.removed_at IS NULL OR rsb.removed_at::date > NULLIF(s.operational_date, '')::date)
-       ) sb ON true
-       LEFT JOIN seat_transitions st ON st.curr_snapshot_id = ss.id
-       WHERE ss.session_id = ANY($1::int[])
-       GROUP BY date_trunc('minute', ss.collected_at)
-       ORDER BY timeline_time ASC;`,
-      [sessionIds]
-    );
-
-    let runningCumulativeSales = 0;
-    const timeline = timelineRes.rows.map((row) => {
-      const sellable = parseInt(row.total_sellable, 10) || 0;
-      const unavail = parseInt(row.total_unavailable, 10) || 0;
-      const newlyUnavail = parseInt(row.newly_unavailable, 10) || 0;
-      runningCumulativeSales += newlyUnavail;
-
-      return {
-        timestamp: new Date(row.timeline_time).toISOString(),
-        time_label: new Date(row.timeline_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Lisbon" }),
-        total_unavailable: unavail,
-        total_available: parseInt(row.total_available, 10) || 0,
-        total_sellable: sellable,
-        occupancy_proxy: sellable > 0 ? unavail / sellable : 0,
-        newly_unavailable: newlyUnavail,
-        newly_available: parseInt(row.newly_available, 10) || 0,
-        sales_velocity_proxy: parseFloat(row.avg_velocity) || 0,
-        sessions_count: parseInt(row.active_sessions, 10) || 0,
-        cumulative_sales_proxy: runningCumulativeSales,
-      };
-    });
-
+    // 6. Timeline is loaded separately by the frontend to keep first render fast
+    const timeline = includeTimeline ? await getMovieTimeline(sessionIds) : [];
     const totalNewlyUnavailable = timeline.reduce((acc, t) => acc + t.newly_unavailable, 0);
 
-    res.json({
+    const payload = setCached(cacheKey, {
       movie,
       overview: {
         sessions_count: currentSessionsCount,
@@ -997,7 +1020,8 @@ apiRouter.get("/movies/:id/detail", async (req, res) => {
       timeline,
       sessions: enrichedSessions,
       cinemas: cinemaBreakdown,
-    });
+    }, 60000);
+    res.json(payload);
   } catch (err: any) {
     console.error("Error fetching movie details:", err);
     res.status(500).json({ error: err.message });
@@ -2219,15 +2243,22 @@ apiRouter.get("/movies/:id/intraday-comparison", async (req, res) => {
       { date: lastWeekStr, targetTs: lastWeekTs },
     ];
 
+    const cacheKey = `movie:${movieId}:intraday-comparison:${targetDateStr}:${targetTimeStr}`;
+    if (!shouldBypassCache(req)) {
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
+    }
+
     const [todaySnap, yesterdaySnap, lastWeekSnap] = await getOrComputeMovieSnapshotsBatch(movieId, targets);
 
-    res.json({
+    const payload = setCached(cacheKey, {
       target_date: targetDateStr,
       target_time: targetTimeStr,
       today: todaySnap,
       yesterday: yesterdaySnap,
       last_week: lastWeekSnap,
-    });
+    }, 60000);
+    res.json(payload);
   } catch (err: any) {
     console.error("Error generating intraday comparison:", err);
     res.status(500).json({ error: err.message });
@@ -2269,6 +2300,12 @@ apiRouter.get("/movies/:id/intraday-curves", async (req, res) => {
       targets.push({ date: lastWeekStr, targetTs: parseLisbonLocalToUTC(lastWeekStr, h) });
     }
 
+    const cacheKey = `movie:${movieId}:intraday-curves:${targetDateStr}`;
+    if (!shouldBypassCache(req)) {
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
+    }
+
     const batchedResults = await getOrComputeMovieSnapshotsBatch(movieId, targets);
 
     const points = hours.map((h, i) => {
@@ -2301,12 +2338,13 @@ apiRouter.get("/movies/:id/intraday-curves", async (req, res) => {
       };
     });
 
-    res.json({
+    const payload = setCached(cacheKey, {
       target_date: targetDateStr,
       yesterday_date: yesterdayStr,
       last_week_date: lastWeekStr,
       curve: points,
-    });
+    }, 60000);
+    res.json(payload);
   } catch (err: any) {
     console.error("Error generating intraday curves:", err);
     res.status(500).json({ error: err.message });
@@ -2744,6 +2782,11 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
       : null;
     const todayStr = dateParam || currentOperationalDate;
     const isViewingToday = (todayStr === currentOperationalDate);
+    const cacheKey = `boxoffice:today:${todayStr}`;
+    if (!shouldBypassCache(req)) {
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
+    }
     const yesterdayStr = getPreviousDateStr(todayStr, 1);
     const tomorrowStr = getNextDateStr(todayStr, 1);
 
@@ -2881,18 +2924,45 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
       velocityMap.set(Number(r.movie_id), parseFloat(r.sales_velocity) || 0);
     }
 
-    // 3. Yesterday snapshots comparison at the same time
-    const yesterdayBatch = await Promise.all(
-      movieIds.map(async (id) => {
-        const snaps = await getOrComputeMovieSnapshotsBatch(id, [
-          { date: yesterdayStr, targetTs: yesterdayTargetTs },
-        ]);
-        return { movieId: id, snap: snaps[0] || null };
-      })
+    // 3. Yesterday snapshots comparison: one cache lookup for all movies, then fallback only for misses
+    const yesterdayCacheRes = await query(
+      `WITH requested_movies AS (SELECT unnest($1::int[]) AS movie_id)
+       SELECT rm.movie_id, mps.snapshot_timestamp, mps.estimated_revenue, mps.estimated_admissions
+       FROM requested_movies rm
+       LEFT JOIN LATERAL (
+         SELECT snapshot_timestamp, estimated_revenue, estimated_admissions
+         FROM movie_performance_snapshots
+         WHERE movie_id = rm.movie_id
+           AND operational_date = $2
+           AND snapshot_timestamp >= $3::timestamptz - INTERVAL '45 minutes'
+           AND snapshot_timestamp <= $3::timestamptz
+         ORDER BY snapshot_timestamp DESC
+         LIMIT 1
+       ) mps ON true;`,
+      [movieIds, yesterdayStr, yesterdayTargetTs.toISOString()]
     );
     const yesterdayMap = new Map<number, any>();
-    for (const item of yesterdayBatch) {
-      yesterdayMap.set(item.movieId, item.snap);
+    for (const row of yesterdayCacheRes.rows) {
+      if (row.snapshot_timestamp) {
+        yesterdayMap.set(Number(row.movie_id), {
+          estimated_revenue: Number(row.estimated_revenue),
+          estimated_admissions: Number(row.estimated_admissions),
+        });
+      }
+    }
+    const missingYesterdayIds = movieIds.filter((id) => !yesterdayMap.has(id));
+    if (missingYesterdayIds.length > 0) {
+      const yesterdayBatch = await Promise.all(
+        missingYesterdayIds.map(async (id) => {
+          const snaps = await getOrComputeMovieSnapshotsBatch(id, [
+            { date: yesterdayStr, targetTs: yesterdayTargetTs },
+          ]);
+          return { movieId: id, snap: snaps[0] || null };
+        })
+      );
+      for (const item of yesterdayBatch) {
+        if (item.snap) yesterdayMap.set(item.movieId, item.snap);
+      }
     }
 
     // 4. Query hourly transitions across active movies for the 09:00-02:00 open cinema window
@@ -3085,7 +3155,7 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     `, [todayStr]);
     const totalCinemasCount = parseInt(totalCinemasRes.rows[0]?.total_cinemas, 10) || 0;
 
-    return res.json({
+    const payload = setCached(cacheKey, {
       summary: {
         operational_date: todayStr,
         current_operational_date: currentOperationalDate,
@@ -3112,7 +3182,8 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
         start: "09:00",
         end: "02:00",
       },
-    });
+    }, 30000);
+    return res.json(payload);
   } catch (err: any) {
     console.error("Error generating today box office:", err);
     res.status(500).json({ error: err.message });

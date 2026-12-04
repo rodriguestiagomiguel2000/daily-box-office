@@ -36,7 +36,7 @@ export function App() {
   const fetchSummary = useCallback(async (isManual = false) => {
     if (isManual) setIsLoadingSummary(true);
     try {
-      const res = await fetch("/api/dashboard/summary");
+      const res = await fetch(`/api/dashboard/summary${isManual ? "?refresh=true" : ""}`);
       const contentType = res.headers.get("content-type");
       if (res.ok && contentType && contentType.includes("application/json")) {
         const data = await res.json();
@@ -75,12 +75,26 @@ export function App() {
   const fetchMovieDetail = useCallback(async (id: number, isManual = false) => {
     if (isManual) setIsLoadingDetail(true);
     try {
-      const res = await fetch(`/api/movies/${id}/detail`);
+      const res = await fetch(`/api/movies/${id}/detail?timeline=false${isManual ? "&refresh=true" : ""}`);
       const contentType = res.headers.get("content-type");
       if (res.ok && contentType && contentType.includes("application/json")) {
         const data = await res.json();
         setMovieDetail(data);
         setIsOffline(false);
+
+        // Load the expensive historical timeline after the main detail view is visible
+        void (async () => {
+          const timelineRes = await fetch(`/api/movies/${id}/detail?only=timeline`);
+          if (!timelineRes.ok) return;
+          const timelineData = await timelineRes.json();
+          setMovieDetail((current) =>
+            current && current.movie.id === id
+              ? { ...current, timeline: timelineData.timeline || [] }
+              : current
+          );
+        })().catch((timelineErr) => {
+          console.warn("Could not load movie timeline:", timelineErr);
+        });
       } else {
         throw new Error(`Server returned status ${res.status}`);
       }
@@ -150,7 +164,7 @@ export function App() {
       collectorStatus?.is_collecting || collectorStatus?.scheduler?.isCollecting
     );
     // Background polling: 60s when idle, 30s during active collection sweep (safety increased from aggressive 3s)
-    const pollIntervalMs = isCollectingNow ? 30000 : 60000;
+    const pollIntervalMs = isCollectingNow ? 60000 : 120000;
 
     const interval = setInterval(() => {
       // Silent background refresh without setting manual loading spinners

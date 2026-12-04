@@ -91,7 +91,10 @@ export const TodayLiveBoxOfficeView: React.FC<TodayLiveBoxOfficeViewProps> = ({
     setError(null);
 
     try {
-      const url = targetDate ? `/api/boxoffice/today?date=${targetDate}` : "/api/boxoffice/today";
+      const params = new URLSearchParams();
+      if (targetDate) params.set("date", targetDate);
+      if (isManual) params.set("refresh", "true");
+      const url = `/api/boxoffice/today${params.size > 0 ? `?${params.toString()}` : ""}`;
       const json = await fetchJson<TodayBoxOfficeResponse>(url);
       setData(json);
       setLastRefreshedAt(new Date());
