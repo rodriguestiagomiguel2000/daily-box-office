@@ -2862,7 +2862,7 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
         WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1)
         ORDER BY s.id, ss.collected_at DESC
       ),
-      ${getSessionPricesSqlCte(`WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1)`)}
+      ${getSessionPricesSqlCte()}
       SELECT
         sl.movie_id,
         m.title,
@@ -2969,7 +2969,7 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
 
     // 4. Query hourly transitions across active movies for the 09:00-02:00 open cinema window
     const hourlyTransRes = await query(`
-      WITH ${getSessionPricesSqlCte("WHERE s.movie_id = ANY($1::int[])")}
+      WITH ${getSessionPricesSqlCte()}
       SELECT
         s.movie_id,
         EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,

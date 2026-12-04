@@ -122,7 +122,7 @@ export function resolveSessionUnitPriceJs(
 export function getSessionPricesSqlCte(sessionWhereSql: string = ""): string {
   return `
     session_prices AS (
-      SELECT 
+      SELECT
         s.id as session_id,
         s.movie_id,
         s.operational_date,
@@ -137,7 +137,6 @@ export function getSessionPricesSqlCte(sessionWhereSql: string = ""): string {
          */
         COALESCE(sb.blocked_count, 0)::int as structural_blocked_seats
       FROM sessions s
-      ${sessionWhereSql}
       LEFT JOIN rooms r ON s.room_id = r.id
       LEFT JOIN movies m ON s.movie_id = m.id
       LEFT JOIN LATERAL (
