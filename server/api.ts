@@ -2975,26 +2975,42 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     }
     markStage("yesterdayComparison");
 
-    // 4. Query hourly transitions - use newly_unavailable as gross sales (not net)
-    const hourlyTransRes = await query(`
+    // 4. Calculate hourly sales from seat_snapshots (unavailable_seats deltas per hour)
+    // This works even when seat_transitions are zero (no per-seat changes detected)
+    const hourlySalesRes = await query(`
+      WITH hourly_occupancy AS (
+        SELECT
+          s.movie_id,
+          EXTRACT(HOUR FROM ss.collected_at AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
+          DATE_TRUNC('hour', ss.collected_at AT TIME ZONE 'Europe/Lisbon') as hour_bucket,
+          SUM(ss.unavailable_seats) as total_unavailable
+        FROM seat_snapshots ss
+        JOIN sessions s ON ss.session_id = s.id
+        WHERE s.movie_id = ANY($1::int[])
+          AND ss.collected_at >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
+          AND ss.collected_at < ((($2::date + 1)::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
+        GROUP BY s.movie_id, lisbon_hour, hour_bucket
+      ),
+      with_lag AS (
+        SELECT
+          movie_id,
+          lisbon_hour,
+          total_unavailable,
+          LAG(total_unavailable) OVER (PARTITION BY movie_id ORDER BY hour_bucket) as prev_unavailable
+        FROM hourly_occupancy
+      )
       SELECT
-        s.movie_id,
-        EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
-        COALESCE(SUM(st.newly_unavailable), 0)::int as gross_tickets,
-        COALESCE(SUM(st.newly_available), 0)::int as returns_tickets
-      FROM seat_transitions st
-      JOIN sessions s ON st.session_id = s.id
-      WHERE s.movie_id = ANY($1::int[])
-        AND st.transition_timestamp >= (($2::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
-        AND st.transition_timestamp < ((($2::date + 1)::text || ' 06:00:00')::timestamp AT TIME ZONE 'Europe/Lisbon')
-      GROUP BY s.movie_id, lisbon_hour;
+        movie_id,
+        lisbon_hour,
+        GREATEST(0, total_unavailable - COALESCE(prev_unavailable, 0))::int as tickets_sold
+      FROM with_lag
+      WHERE total_unavailable > COALESCE(prev_unavailable, 0);
     `, [movieIds, todayStr]);
     markStage("hourlyTransitions");
 
-    console.log(`[Today] Hourly transitions: ${hourlyTransRes.rows.length} rows for ${movieIds.length} movies`);
-    if (hourlyTransRes.rows.length > 0) {
-      const sample = hourlyTransRes.rows[0];
-      console.log(`[Today] Sample: movie=${sample.movie_id} hour=${sample.lisbon_hour} gross=${sample.gross_tickets} returns=${sample.returns_tickets}`);
+    console.log(`[Today] Hourly sales from snapshots: ${hourlySalesRes.rows.length} rows`);
+    if (hourlySalesRes.rows.length > 0) {
+      console.log(`[Today] Sample:`, hourlySalesRes.rows[0]);
     }
 
     // Map: hour -> { tickets, revenue, byMovie: Map<movieId, { tickets, revenue }> }
@@ -3003,12 +3019,11 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
       hourMap.set(h.hour, { tickets: 0, revenue: 0, byMovie: new Map() });
     }
 
-    for (const row of hourlyTransRes.rows) {
+    for (const row of hourlySalesRes.rows) {
       const h = Number(row.lisbon_hour);
       const mId = Number(row.movie_id);
-      // Use gross tickets (newly_unavailable) instead of net to avoid zero when sales=returns
-      const tickets = Math.max(0, Number(row.gross_tickets) || 0);
-      // Estimate revenue with average ticket price fallback
+      const tickets = Math.max(0, Number(row.tickets_sold) || 0);
+      // Estimate revenue with average ticket price
       const avgPrice = 8.75;
       const revenue = Math.round(tickets * avgPrice * 100) / 100;
 
