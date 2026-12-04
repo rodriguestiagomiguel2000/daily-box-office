@@ -2975,12 +2975,13 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     }
     markStage("yesterdayComparison");
 
-    // 4. Query hourly transitions - simplified version without price join for speed
+    // 4. Query hourly transitions - use newly_unavailable as gross sales (not net)
     const hourlyTransRes = await query(`
       SELECT
         s.movie_id,
         EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
-        COALESCE(SUM(st.newly_unavailable - st.newly_available), 0)::int as net_tickets
+        COALESCE(SUM(st.newly_unavailable), 0)::int as gross_tickets,
+        COALESCE(SUM(st.newly_available), 0)::int as returns_tickets
       FROM seat_transitions st
       JOIN sessions s ON st.session_id = s.id
       WHERE s.movie_id = ANY($1::int[])
@@ -2990,9 +2991,10 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     `, [movieIds, todayStr]);
     markStage("hourlyTransitions");
 
-    console.log(`[Today] Hourly transitions query returned ${hourlyTransRes.rows.length} rows for ${movieIds.length} movies on ${todayStr}`);
+    console.log(`[Today] Hourly transitions: ${hourlyTransRes.rows.length} rows for ${movieIds.length} movies`);
     if (hourlyTransRes.rows.length > 0) {
-      console.log(`[Today] Sample transition:`, hourlyTransRes.rows[0]);
+      const sample = hourlyTransRes.rows[0];
+      console.log(`[Today] Sample: movie=${sample.movie_id} hour=${sample.lisbon_hour} gross=${sample.gross_tickets} returns=${sample.returns_tickets}`);
     }
 
     // Map: hour -> { tickets, revenue, byMovie: Map<movieId, { tickets, revenue }> }
@@ -3004,8 +3006,11 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     for (const row of hourlyTransRes.rows) {
       const h = Number(row.lisbon_hour);
       const mId = Number(row.movie_id);
-      const tickets = Number(row.net_tickets) || 0;
-      const revenue = Math.round((parseFloat(row.net_revenue) || 0) * 100) / 100;
+      // Use gross tickets (newly_unavailable) instead of net to avoid zero when sales=returns
+      const tickets = Math.max(0, Number(row.gross_tickets) || 0);
+      // Estimate revenue with average ticket price fallback
+      const avgPrice = 8.75;
+      const revenue = Math.round(tickets * avgPrice * 100) / 100;
 
       if (hourMap.has(h)) {
         const entry = hourMap.get(h)!;
