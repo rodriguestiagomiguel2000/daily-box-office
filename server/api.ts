@@ -2775,6 +2775,13 @@ apiRouter.get("/movies/:id/hourly-breakdown", async (req, res) => {
 
 // GET /api/boxoffice/today (and /api/boxoffice/live)
 apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
+  const requestStartedAt = Date.now();
+  let stageStartedAt = requestStartedAt;
+  const stageTimes: Record<string, number> = {};
+  const markStage = (name: string) => {
+    stageTimes[name] = Date.now() - stageStartedAt;
+    stageStartedAt = Date.now();
+  };
   try {
     const currentOperationalDate = getOperationalDateStr();
     const dateParam = typeof req.query.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
@@ -2855,8 +2862,8 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
         WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1)
         ORDER BY s.id, ss.collected_at DESC
       ),
-      ${getSessionPricesSqlCte()}
-      SELECT 
+      ${getSessionPricesSqlCte(`WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1)`)}
+      SELECT
         sl.movie_id,
         m.title,
         m.poster_url,
@@ -2879,6 +2886,7 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
       HAVING COUNT(DISTINCT sl.session_id) > 0 OR SUM(GREATEST(0, sl.unavailable_seats - sl.structural_blocked_seats)) > 0
       ORDER BY revenue_today DESC;
     `, [todayStr]);
+    markStage("todaySessions");
 
     const activeRows = sessionsRes.rows;
     if (activeRows.length === 0) {
@@ -2923,6 +2931,7 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     for (const r of mpsVelocityRes.rows) {
       velocityMap.set(Number(r.movie_id), parseFloat(r.sales_velocity) || 0);
     }
+    markStage("velocity");
 
     // 3. Yesterday snapshots comparison: one cache lookup for all movies, then fallback only for misses
     const yesterdayCacheRes = await query(
@@ -2952,23 +2961,16 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
     }
     const missingYesterdayIds = movieIds.filter((id) => !yesterdayMap.has(id));
     if (missingYesterdayIds.length > 0) {
-      const yesterdayBatch = await Promise.all(
-        missingYesterdayIds.map(async (id) => {
-          const snaps = await getOrComputeMovieSnapshotsBatch(id, [
-            { date: yesterdayStr, targetTs: yesterdayTargetTs },
-          ]);
-          return { movieId: id, snap: snaps[0] || null };
-        })
-      );
-      for (const item of yesterdayBatch) {
-        if (item.snap) yesterdayMap.set(item.movieId, item.snap);
-      }
+      // Do not run the expensive per-movie fallback here: it can keep this endpoint busy for minutes.
+      // Comparisons appear as unavailable until the collector has generated the relevant snapshot.
+      console.log(`[Today] Yesterday comparison unavailable for ${missingYesterdayIds.length} movie(s); skipping fallback aggregation.`);
     }
+    markStage("yesterdayComparison");
 
     // 4. Query hourly transitions across active movies for the 09:00-02:00 open cinema window
     const hourlyTransRes = await query(`
-      WITH ${getSessionPricesSqlCte()}
-      SELECT 
+      WITH ${getSessionPricesSqlCte("WHERE s.movie_id = ANY($1::int[])")}
+      SELECT
         s.movie_id,
         EXTRACT(HOUR FROM st.transition_timestamp AT TIME ZONE 'Europe/Lisbon')::int as lisbon_hour,
         COALESCE(SUM(st.newly_unavailable - st.newly_available), 0)::int as net_tickets,
@@ -2983,6 +2985,7 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
         )
       GROUP BY s.movie_id, lisbon_hour;
     `, [movieIds, todayStr]);
+    markStage("hourlyTransitions");
 
     // Map: hour -> { tickets, revenue, byMovie: Map<movieId, { tickets, revenue }> }
     const hourMap = new Map<number, { tickets: number; revenue: number; byMovie: Map<number, { tickets: number; revenue: number }> }>();
@@ -3154,6 +3157,8 @@ apiRouter.get(["/boxoffice/today", "/boxoffice/live"], async (req, res) => {
       WHERE (s.operational_date = $1 OR TO_CHAR((s.starts_at AT TIME ZONE 'Europe/Lisbon') - INTERVAL '6 hours', 'YYYY-MM-DD') = $1);
     `, [todayStr]);
     const totalCinemasCount = parseInt(totalCinemasRes.rows[0]?.total_cinemas, 10) || 0;
+    markStage("responseBuild");
+    console.log(`[Today timings] total=${Date.now() - requestStartedAt}ms ${JSON.stringify(stageTimes)}`);
 
     const payload = setCached(cacheKey, {
       summary: {
@@ -3383,12 +3388,19 @@ apiRouter.get("/movies/:id/presale-curve", async (req, res) => {
       return res.status(400).json({ error: "Invalid movie ID" });
     }
 
+    const cacheKey = `presale-curve:${movieId}`;
+    if (!shouldBypassCache(req)) {
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
+    }
+
     const data = await getMoviePresaleCurve(movieId);
     if (!data) {
       return res.status(404).json({ error: "Movie not found" });
     }
 
-    res.json(data);
+    const payload = setCached(cacheKey, data, 60000);
+    res.json(payload);
   } catch (err: any) {
     console.error(`Error fetching presale curve for movie ${req.params.id}:`, err);
     res.status(500).json({ error: err.message });

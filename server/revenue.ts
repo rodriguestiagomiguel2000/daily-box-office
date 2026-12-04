@@ -119,7 +119,7 @@ export function resolveSessionUnitPriceJs(
  * - gamma (the calibration discount/premium factor)
  * - resolved_unit_price (calibrated price = ROUND(raw * gamma, 2))
  */
-export function getSessionPricesSqlCte(): string {
+export function getSessionPricesSqlCte(sessionWhereSql: string = ""): string {
   return `
     session_prices AS (
       SELECT 
@@ -137,6 +137,7 @@ export function getSessionPricesSqlCte(): string {
          */
         COALESCE(sb.blocked_count, 0)::int as structural_blocked_seats
       FROM sessions s
+      ${sessionWhereSql}
       LEFT JOIN rooms r ON s.room_id = r.id
       LEFT JOIN movies m ON s.movie_id = m.id
       LEFT JOIN LATERAL (

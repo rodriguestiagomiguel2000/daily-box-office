@@ -89,19 +89,26 @@ export const TodayLiveBoxOfficeView: React.FC<TodayLiveBoxOfficeViewProps> = ({
       setIsLoading(true);
     }
     setError(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
 
     try {
       const params = new URLSearchParams();
       if (targetDate) params.set("date", targetDate);
       if (isManual) params.set("refresh", "true");
       const url = `/api/boxoffice/today${params.size > 0 ? `?${params.toString()}` : ""}`;
-      const json = await fetchJson<TodayBoxOfficeResponse>(url);
+      const json = await fetchJson<TodayBoxOfficeResponse>(url, { signal: controller.signal });
       setData(json);
       setLastRefreshedAt(new Date());
     } catch (err: any) {
       console.error("Error fetching today box office:", err);
-      setError(err.message || "Failed to load today's live box office data");
+      setError(
+        err?.name === "AbortError"
+          ? "The server took more than 30 seconds to respond. Please try again."
+          : err.message || "Failed to load today's live box office data"
+      );
     } finally {
+      window.clearTimeout(timeoutId);
       setIsLoading(false);
       setIsRefreshing(false);
       setIsNavigatingDate(false);

@@ -1,6 +1,7 @@
 import { query } from "./db";
 import { normalizeDateStr, addDays, getDayDifference } from "./boxoffice";
 import { getSessionPricesSqlCte } from "./revenue";
+import { getCached, setCached, shouldBypassCache } from "./cache";
 
 export interface PresaleBucket {
   days_before_release: number; // e.g. 7 for T-7, 0 for T-0
@@ -73,6 +74,17 @@ export function calculateDaysBeforeRelease(operationalDate: string, collectedAt:
  * Computes the day-bucketed cumulative presale curve for a movie's opening day sessions.
  */
 export async function getMoviePresaleCurve(movieId: number): Promise<MoviePresaleCurveResponse | null> {
+  const requestStartedAt = Date.now();
+  let stageStartedAt = requestStartedAt;
+  const stageTimes: Record<string, number> = {};
+  const markStage = (name: string) => {
+    stageTimes[name] = Date.now() - stageStartedAt;
+    stageStartedAt = Date.now();
+  };
+
+  const cacheKey = `presale-curve:${movieId}:${Date.now()}`;
+  // Cache lookup handled in API endpoint
+
   // 1. Fetch movie metadata
   const movieRes = await query<{
     id: number;
@@ -184,8 +196,7 @@ export async function getMoviePresaleCurve(movieId: number): Promise<MoviePresal
     };
   }
 
-  // 3. Query day-bucketed cumulative presale curve across all opening day sessions
-  // For each distinct days_before_release (T-14, ... T-0), we take the LATEST snapshot of each session on or before that bucket's date
+  // 3. Query day-bucketed cumulative presale curve
   const bucketsRes = await query<{
     days_before_release: number;
     calendar_date: string;
